@@ -7,11 +7,20 @@ kylin_windows.py - 银河麒麟 V10 SP1 (UKUI / X11) 批量窗口管理小工具
     开了很多个终端窗口 / 文件夹窗口，其中一部分被最小化或藏在别的工作区，
     想「一次」把同一个程序的所有窗口恢复到当前桌面并同时显示出来。
 
+默认行为：原位恢复（不改变窗口位置与大小）
+    - 恢复前用 wmctrl -lG 记录每个窗口的几何，恢复后原样写回，
+      抵消窗口管理器重新 placement 造成的位置漂移；
+    - 恢复顺序为 activate -> remove,hidden -> windowmap（仅最后兜底），
+      避免直接 windowmap 被当成新窗口重新摆位；
+    - 双屏下窗口各自留在原本的屏幕，不会被挪动或跨屏。
+
+可选平铺：--tile 按「窗口原本所在的屏幕」分组，在各屏幕内部排布，
+    不会把窗口铺到跨越两个屏幕的位置；原本就跨屏的窗口保持原状。
+
 原理：
-    UKUI 的窗口管理器遵守 EWMH 规范，通过 wmctrl 可以读写
-    _NET_CLIENT_LIST / _NET_WM_STATE_HIDDEN / _NET_WM_DESKTOP / _NET_ACTIVE_WINDOW
-    等属性；xprop 用来判断窗口是否处于 HIDDEN（最小化）状态；
-    xdotool 的 windowmap 作为恢复最小化的补充手段（可选）。
+    UKUI 的窗口管理器遵守 EWMH 规范，通过 wmctrl 读写
+    _NET_CLIENT_LIST / _NET_WM_STATE_HIDDEN / _NET_WM_DESKTOP / _NET_ACTIVE_WINDOW；
+    xprop 判断窗口状态；xrandr 解析各显示器矩形；xdotool 仅作恢复兜底。
 
 依赖（在麒麟机器上执行一次）：
     sudo apt install wmctrl x11-utils xdotool python3-tk
@@ -21,13 +30,14 @@ kylin_windows.py - 银河麒麟 V10 SP1 (UKUI / X11) 批量窗口管理小工具
 用法：
     python3 kylin_windows.py doctor                      # 拷到新机器后先跑一次自检
     python3 kylin_windows.py list                        # 列出窗口分组及隐藏数
-    python3 kylin_windows.py show terminal               # 恢复所有终端窗口
-    python3 kylin_windows.py show folder                 # 恢复所有文件夹窗口
-    python3 kylin_windows.py show terminal --tile        # 恢复并网格平铺
+    python3 kylin_windows.py show terminal               # 原位恢复所有终端窗口（推荐）
+    python3 kylin_windows.py show folder                 # 原位恢复所有文件夹窗口
+    python3 kylin_windows.py show terminal --tile        # 在各自屏幕内平铺
     python3 kylin_windows.py show terminal --tile --cols 3 --above
+    python3 kylin_windows.py show terminal --no-restore-geometry  # 不写回原几何
     python3 kylin_windows.py show wps --tile            # 任意应用（WM_CLASS/标题关键字）
     python3 kylin_windows.py show terminal,folder,wps   # 逗号分隔，一次选多个应用
-    python3 kylin_windows.py show all --tile            # 所有应用的所有窗口
+    python3 kylin_windows.py show all                   # 所有应用的所有窗口
     python3 kylin_windows.py show peony --dry-run       # 只打印计划，不实际操作
     python3 kylin_windows.py gui                        # 图形选择界面
 
@@ -146,6 +156,15 @@ class Window(object):
                       r"(\d+),\s*(\d+),\s*(\d+),\s*(\d+)", self.props())
         return tuple(int(v) for v in m.groups()) if m else (0, 0, 0, 0)
 
+    def refresh(self):
+        """清空属性缓存，恢复动作之后重新读取窗口状态。"""
+        self._props = None
+
+    @property
+    def maximized(self):
+        """最大化窗口的位置由 WM 管理，不应被写回几何打断。"""
+        return "_NET_WM_STATE_MAXIMIZED" in self.props()
+
     def matches(self, keys):
         hay = (self.wm_class + " " + self.title).lower()
         return any(k.lower() in hay for k in keys)
@@ -207,6 +226,144 @@ def desktop_info():
     return current, area or (0, 0, 1920, 1080)
 
 
+# --------------------------------------------------------------------------
+# 几何与多屏
+# --------------------------------------------------------------------------
+def window_geometry():
+    """用 wmctrl -lG 读取所有窗口的客户区几何 {wid: (x, y, w, h)}。
+
+    读与写都用 wmctrl，坐标语义自洽：把这里读到的四个值原样传给
+    `wmctrl -e 0,x,y,w,h` 即可让窗口回到原来的位置和大小（含双屏全局坐标）。
+    """
+    rc, out, _ = run(["wmctrl", "-lG"])
+    if rc != 0:
+        return {}
+    geoms = {}
+    for line in out.splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 6:
+            continue
+        try:
+            x, y, w, h = (int(parts[2]), int(parts[3]), int(parts[4]), int(parts[5]))
+        except ValueError:
+            continue
+        if w > 0 and h > 0:
+            geoms[parts[0]] = (x, y, w, h)
+    return geoms
+
+
+def virtual_geometry():
+    """虚拟桌面的整体矩形 (x, y, w, h)，用于估算面板占位。"""
+    rc, out, _ = run(["wmctrl", "-d"])
+    if rc == 0:
+        for line in out.splitlines():
+            if "*" in line.split("DG:")[0]:
+                m = re.search(r"DG:\s*(\d+)x(\d+)", line)
+                if m:
+                    return (0, 0, int(m.group(1)), int(m.group(2)))
+    return (0, 0, 1920, 1080)
+
+
+def screen_work_areas():
+    """返回每个显示器可用于平铺的矩形 [(name, x, y, w, h), ...]。
+
+    xrandr 给出每块屏的物理矩形；再从 wmctrl -d 的 DG/WA 差值估算主屏
+    顶部/底部面板高度并仅应用到主屏，避免窗口被任务栏遮挡。
+    xrandr 不可用时退化为 wmctrl 的单块工作区。
+    """
+    raw = []
+    rc, out, _ = run(["xrandr", "--query"])
+    if rc == 0:
+        for line in out.splitlines():
+            m = re.search(r"(\S+)\s+connected\s+(?:primary\s+)?"
+                          r"(\d+)x(\d+)\+(-?\d+)\+(-?\d+)", line)
+            if m:
+                w, h = int(m.group(2)), int(m.group(3))
+                if w > 0 and h > 0:
+                    raw.append((m.group(1), int(m.group(4)), int(m.group(5)), w, h))
+    if not raw:
+        _, area = desktop_info()
+        return [("SCREEN", area[0], area[1], area[2], area[3])]
+    raw.sort(key=lambda s: (s[1], s[2]))
+
+    dg = virtual_geometry()
+    _, wa = desktop_info()
+    top = max(0, wa[1] - dg[1])
+    bottom = max(0, (dg[1] + dg[3]) - (wa[1] + wa[3]))
+    primary = min(range(len(raw)), key=lambda i: abs(raw[i][1]) + abs(raw[i][2]))
+    result = []
+    for i, (name, x, y, w, h) in enumerate(raw):
+        t = top if i == primary else 0
+        b = bottom if i == primary else 0
+        if h - t - b > 100:
+            result.append((name, x, y + t, w, h - t - b))
+        else:
+            result.append((name, x, y, w, h))
+    return result
+
+
+def screen_for(geom, areas):
+    """判断窗口原本属于哪块屏：优先中心点命中，否则取重叠面积最大的。"""
+    x, y, w, h = geom
+    cx, cy = x + w / 2.0, y + h / 2.0
+    for i, (_, sx, sy, sw, sh) in enumerate(areas):
+        if sx <= cx < sx + sw and sy <= cy < sy + sh:
+            return i
+    best, best_area = 0, -1
+    for i, (_, sx, sy, sw, sh) in enumerate(areas):
+        ox = max(0, min(x + w, sx + sw) - max(x, sx))
+        oy = max(0, min(y + h, sy + sh) - max(y, sy))
+        if ox * oy > best_area:
+            best, best_area = i, ox * oy
+    return best
+
+
+def spans_multiple_screens(geom, areas):
+    """窗口是否原本就横跨多块屏（这种窗口平铺时保持原状，不强行塞进单屏）。"""
+    x, y, w, h = geom
+    hit = 0
+    for _, sx, sy, sw, sh in areas:
+        ox = max(0, min(x + w, sx + sw) - max(x, sx))
+        oy = max(0, min(y + h, sy + sh) - max(y, sy))
+        if ox > 0 and oy > 0:
+            hit += 1
+    return hit > 1
+
+
+def tiled_cells(wins, geoms, areas, cols, gap, all_screens=False, emit=print):
+    """按屏幕分组计算平铺格子。
+
+    返回 ({wid: (x, y, w, h) 外框格子}, 保持原状的 wid 集合)。
+    每个窗口只在它原本所在的屏幕内排布，因此不会跨屏、也不会被挪到另一块屏。
+    """
+    if all_screens:
+        x0 = min(s[1] for s in areas)
+        y0 = min(s[2] for s in areas)
+        x1 = max(s[1] + s[3] for s in areas)
+        y1 = max(s[2] + s[4] for s in areas)
+        cells = grid_layout(len(wins), (x0, y0, x1 - x0, y1 - y0), cols, gap)
+        return dict((w.wid, c) for w, c in zip(wins, cells)), set()
+
+    groups, keep = {}, set()
+    for w in wins:
+        g = geoms.get(w.wid)
+        if not g:
+            groups.setdefault(0, []).append(w)
+        elif spans_multiple_screens(g, areas):
+            keep.add(w.wid)
+        else:
+            groups.setdefault(screen_for(g, areas), []).append(w)
+    out = {}
+    for idx, group in sorted(groups.items()):
+        cells = grid_layout(len(group), areas[idx][1:], cols, gap)
+        for w, c in zip(group, cells):
+            out[w.wid] = c
+        emit("  屏幕 %s：在本屏内平铺 %d 个窗口" % (areas[idx][0], len(group)))
+    if keep:
+        emit("  原本横跨多屏的 %d 个窗口保持原位置，不参与平铺" % len(keep))
+    return out, keep
+
+
 def choose(group, wins, include_dialogs=False):
     """按分组名/关键字挑选窗口，支持逗号分隔同时选多个应用。
 
@@ -262,30 +419,52 @@ def grid_layout(n, area, cols=None, gap=GAP):
 
 
 def restore(wins, tile=False, cols=None, above=False, keep_desktop=False,
-            gap=GAP, dry_run=False, emit=print):
+            gap=GAP, restore_geometry=True, tile_all_screens=False,
+            dry_run=False, emit=print):
     """把选中的窗口全部恢复到当前桌面并展示出来。
 
-    步骤（逐窗口）：拉到当前工作区 -> 解除最小化 -> 依次激活提升层叠顺序
-                   -> 可选置顶 -> 可选取消最大化并平铺。
+    默认「原位恢复」：先记录每个窗口隐藏前的几何，恢复后原样写回，
+    因此双屏下窗口仍停留在原来的屏幕和坐标，不会跨屏、不会重排。
+    --tile 时才按窗口原本所属屏幕分组，在各自屏幕内部平铺。
     """
     if not wins:
         emit("没有匹配的窗口，什么也不做。")
         return []
     cur, area = desktop_info()
-    cells = grid_layout(len(wins), area, cols, gap) if tile else []
-    emit("当前工作区：%s，可用区域：%dx%d @ (%d,%d)" % (cur, area[2], area[3], area[0], area[1]))
+    geoms = window_geometry()
+    areas = screen_work_areas()
+    cells, keep = ({}, set())
+    if tile:
+        cells, keep = tiled_cells(wins, geoms, areas, cols, gap,
+                                  tile_all_screens, emit)
+
+    emit("当前工作区：%s；虚拟桌面可用区域：%dx%d @ (%d,%d)" %
+         (cur, area[2], area[3], area[0], area[1]))
+    emit("检测到 %d 块屏幕：%s" %
+         (len(areas), ", ".join("%s %dx%d+%d+%d" % (s[0], s[3], s[4], s[1], s[2])
+                                for s in areas)))
     emit("选中 %d 个窗口，隐藏 %d 个；模式：%s" %
          (len(wins), sum(1 for w in wins if w.hidden),
-          "恢复并平铺" if tile else "仅恢复展示"))
+          "按屏幕分组平铺" if tile else "原位恢复（位置与大小保持不变）"))
+    if restore_geometry and not tile:
+        emit("已记录 %d 个窗口的原几何，恢复后原样写回" % len(geoms))
+
     if dry_run:
         emit("--- 预演模式（不实际操作）---")
-        for i, w in enumerate(wins):
-            emit("  %s %-20s %s" % (w.wid, w.app, w.title[:40]))
+        for w in wins:
+            g = geoms.get(w.wid)
+            origin = "%d,%d %dx%d" % g if g else "未知"
+            emit("  %s %-20s 原位置 %s" % (w.wid, w.app, origin))
             if tile:
-                x, y, cw, ch = cells[i]
-                l, r, t, b = w.frame
-                emit("      -> (%d,%d) %dx%d" %
-                     (x, y, max(1, cw - l - r), max(1, ch - t - b)))
+                if w.wid in keep:
+                    emit("      -> 保持原位置（原本就跨屏）")
+                elif w.wid in cells:
+                    x, y, cw, ch = cells[w.wid]
+                    l, r, t, b = w.frame
+                    emit("      -> 本屏内平铺到 (%d,%d) %dx%d" %
+                         (x, y, max(1, cw - l - r), max(1, ch - t - b)))
+            else:
+                emit("      -> 原位恢复 %s" % origin)
         return cells
 
     xdotool_ok = has("xdotool")
@@ -297,30 +476,49 @@ def restore(wins, tile=False, cols=None, above=False, keep_desktop=False,
         if rc != 0:
             failed.append(" ".join(args) + ("：" + err.strip() if err.strip() else ""))
 
-    for i, w in enumerate(wins):
+    def write_back(wid, geom):
+        """把 wmctrl -lG 读到的四个值原样写回（不加减边框，坐标语义自洽）。"""
+        x, y, ww, hh = geom
+        wm(["wmctrl", "-i", "-r", wid, "-e", "0,%d,%d,%d,%d" % (x, y, ww, hh)])
+
+    for w in wins:
         # 1. 从别的工作区拉回当前工作区；-1 表示 sticky（所有工作区），跳过
         if not keep_desktop and w.desktop != -1 and w.desktop != cur:
             wm(["wmctrl", "-i", "-r", w.wid, "-t", str(cur)])
-        # 2. 解除最小化：windowmap 兜底 + EWMH 消息
-        if xdotool_ok:
-            run(["xdotool", "windowmap", w.wid])
-        wm(["wmctrl", "-i", "-r", w.wid, "-b", "remove,hidden"])
-        # 3. 激活 + 显式 raise（部分 WM 有焦点防窃取，只 activate 可能不提升层叠）
+        # 2. 标准激活：让窗口管理器自己 unminimize，最大限度保留原几何
         wm(["wmctrl", "-i", "-a", w.wid])
+        w.refresh()
+        # 3. 仅当仍处于隐藏态才进一步兜底，避免 windowmap 触发重新摆位
+        if w.hidden:
+            wm(["wmctrl", "-i", "-r", w.wid, "-b", "remove,hidden"])
+            w.refresh()
+            if w.hidden and xdotool_ok:
+                run(["xdotool", "windowmap", w.wid])
+        # 4. 显式 raise 提升层叠（部分 WM 有焦点防窃取，只 activate 可能不提升）
         if xdotool_ok:
             run(["xdotool", "windowraise", w.wid])
-        # 4. 可选「窗口置顶」
+        # 5. 可选「窗口置顶」
         if above:
             wm(["wmctrl", "-i", "-r", w.wid, "-b", "add,above"])
-        # 5. 平铺：先去掉最大化/全屏，否则 geometry 不生效
+        # 6. 几何处理
         if tile:
-            wm(["wmctrl", "-i", "-r", w.wid, "-b", "remove,maximized_vert,maximized_horz"])
-            wm(["wmctrl", "-i", "-r", w.wid, "-b", "remove,fullscreen"])
-            x, y, cw, ch = cells[i]
-            # wmctrl -e 的 w/h 是客户区尺寸，减去装饰边框后窗口外框才恰好填满格子
-            l, r, t, b = w.frame
-            wm(["wmctrl", "-i", "-r", w.wid, "-e", "0,%d,%d,%d,%d" %
-                (x, y, max(1, cw - l - r), max(1, ch - t - b))])
+            if w.wid in keep:
+                if restore_geometry and w.wid in geoms:
+                    write_back(w.wid, geoms[w.wid])
+            elif w.wid in cells:
+                wm(["wmctrl", "-i", "-r", w.wid, "-b",
+                    "remove,maximized_vert,maximized_horz"])
+                wm(["wmctrl", "-i", "-r", w.wid, "-b", "remove,fullscreen"])
+                x, y, cw, ch = cells[w.wid]
+                # 格子是外框尺寸，减去装饰边框后才是 wmctrl -e 的客户区尺寸
+                l, r, t, b = w.frame
+                wm(["wmctrl", "-i", "-r", w.wid, "-e", "0,%d,%d,%d,%d" %
+                    (x, y, max(1, cw - l - r), max(1, ch - t - b))])
+        elif restore_geometry and w.wid in geoms:
+            if w.maximized:
+                emit("  %s 原为最大化窗口，保持最大化状态（不写回几何）" % w.wid)
+            else:
+                write_back(w.wid, geoms[w.wid])
         time.sleep(STEP_DELAY)
         emit("  已恢复 %s [%s] %s" % (w.wid, w.app, w.title[:40]))
     # 最后一次激活，让焦点落在最后一个窗口上
@@ -413,16 +611,23 @@ def launch_gui():
                 emit("间距必须是整数，已用默认值。")
         restore(choose(name, state["wins"], dialogs_var.get()), tile=tile,
                 cols=parsed, gap=gap, above=above_var.get(),
-                keep_desktop=keep_var.get(), emit=emit)
+                keep_desktop=keep_var.get(), restore_geometry=geo_var.get(),
+                tile_all_screens=all_screens_var.get(), emit=emit)
         refresh()
 
-    ttk.Button(right, text="全部显示", width=16, command=lambda: do(False)).pack(pady=(0, 6))
-    ttk.Button(right, text="恢复并平铺", width=16, command=lambda: do(True)).pack(pady=(0, 12))
+    ttk.Button(right, text="原位恢复（推荐）", width=16,
+               command=lambda: do(False)).pack(pady=(0, 6))
+    ttk.Button(right, text="按屏幕平铺", width=16,
+               command=lambda: do(True)).pack(pady=(0, 12))
     ttk.Button(right, text="刷新列表", width=16, command=refresh).pack(pady=(0, 20))
 
     above_var = tk.BooleanVar(value=False)
     keep_var = tk.BooleanVar(value=False)
     dialogs_var = tk.BooleanVar(value=False)
+    geo_var = tk.BooleanVar(value=True)
+    all_screens_var = tk.BooleanVar(value=False)
+    ttk.Checkbutton(right, text="写回原几何(保位置)", variable=geo_var).pack(anchor=tk.W, pady=2)
+    ttk.Checkbutton(right, text="平铺时跨整个桌面", variable=all_screens_var).pack(anchor=tk.W, pady=2)
     ttk.Checkbutton(right, text="同时置顶(above)", variable=above_var).pack(anchor=tk.W, pady=2)
     ttk.Checkbutton(right, text="保留原工作区", variable=keep_var).pack(anchor=tk.W, pady=2)
     ttk.Checkbutton(right, text="包含对话框窗口", variable=dialogs_var).pack(anchor=tk.W, pady=2)
@@ -502,12 +707,22 @@ def doctor(emit=print):
         else:
             emit("[警告] xprop 未返回属性：功能仍可用，但隐藏数与边框补偿按默认值处理")
     cur, area = desktop_info()
-    emit("[OK] 当前工作区 %s；平铺可用区域 %dx%d @ (%d,%d)" %
+    emit("[OK] 当前工作区 %s；虚拟桌面可用区域 %dx%d @ (%d,%d)" %
          (cur, area[2], area[3], area[0], area[1]))
+    areas = screen_work_areas()
+    if has("xrandr"):
+        emit("[OK] 检测到 %d 块屏幕：%s" %
+             (len(areas), ", ".join("%s %dx%d+%d+%d" % (s[0], s[3], s[4], s[1], s[2])
+                                    for s in areas)))
+    else:
+        emit("[提示] 未找到 xrandr，多屏平铺将退化为单区域；建议 sudo apt install x11-xserver-utils")
+    geoms = window_geometry()
+    emit("[OK] 读取到 %d 个窗口的原几何（用于原位恢复）" % len(geoms))
     emit("=== 结论：环境可用，可以一次跑通 ===")
+    emit("默认 show 为原位恢复：窗口位置、大小、所属屏幕都保持不变")
     emit("下一步①：python3 kylin_windows.py list")
-    emit("下一步②：python3 kylin_windows.py show terminal --tile --dry-run")
-    emit("下一步③：去掉 --dry-run 正式执行；或 python3 kylin_windows.py gui")
+    emit("下一步②：python3 kylin_windows.py show terminal --dry-run")
+    emit("下一步③：去掉 --dry-run 正式执行；需要重排时才加 --tile")
     return 0
 
 
@@ -521,10 +736,10 @@ def main(argv=None):
         epilog="示例：\n"
                "  python3 kylin_windows.py doctor                 # 新机器首次自检\n"
                "  python3 kylin_windows.py list\n"
-               "  python3 kylin_windows.py show terminal --tile\n"
-               "  python3 kylin_windows.py show folder --tile --cols 2\n"
-               "  python3 kylin_windows.py show wps --tile           # 任意应用\n"
-               "  python3 kylin_windows.py show terminal,folder,wps  # 多个应用\n"
+               "  python3 kylin_windows.py show terminal          # 原位恢复（推荐）\n"
+               "  python3 kylin_windows.py show folder --tile     # 各屏幕内平铺\n"
+               "  python3 kylin_windows.py show wps               # 任意应用\n"
+               "  python3 kylin_windows.py show terminal,folder   # 多个应用\n"
                "  python3 kylin_windows.py gui")
     sub = parser.add_subparsers(dest="cmd")
 
@@ -535,9 +750,13 @@ def main(argv=None):
     p = sub.add_parser("show", help="恢复指定分组的全部窗口")
     p.add_argument("group", help="terminal / folder / all / 任意 WM_CLASS 或标题关键字 / "
                                  "逗号分隔的多个分组与关键字")
-    p.add_argument("--tile", action="store_true", help="恢复后按网格平铺，互不遮挡")
+    p.add_argument("--tile", action="store_true", help="按窗口原本所属屏幕分组平铺（默认不重排）")
     p.add_argument("--cols", type=int, default=None, help="平铺列数（默认自动 sqrt）")
     p.add_argument("--gap", type=int, default=GAP, help="平铺间距像素（默认 %d）" % GAP)
+    p.add_argument("--no-restore-geometry", action="store_true",
+                   help="不把窗口写回隐藏前的位置（默认会写回）")
+    p.add_argument("--tile-all-screens", action="store_true",
+                   help="把整个虚拟桌面当作一块大屏平铺（可能跨屏，默认关闭）")
     p.add_argument("--above", action="store_true", help="恢复后把窗口设为置顶")
     p.add_argument("--include-dialogs", action="store_true",
                    help="把对话框/工具窗口也一起恢复（默认只处理普通窗口）")
@@ -560,21 +779,36 @@ def main(argv=None):
         print("可操作的分组（预设别名 + 当前运行的每个 WM_CLASS）：")
         for name in all_group_names(wins):
             print("  " + describe(name, choose(name, wins)))
-        print("\n全部窗口明细（方括号为状态标记）：")
+        geoms = window_geometry()
+        areas = screen_work_areas()
+        print("\n全部窗口明细（含原位置与所属屏幕）：")
         for w in wins:
             tags = []
             if w.hidden:
                 tags.append("隐藏")
             if not w.is_normal:
                 tags.append("非普通窗口")
-            print("  %-12s d=%-2s %-20s %-24s %s" %
-                  (w.wid, w.desktop, w.app, w.wm_class[:24], w.title[:44]),
+            if w.maximized:
+                tags.append("最大化")
+            g = geoms.get(w.wid)
+            pos = "%d,%d %dx%d" % g if g else "几何未知"
+            if g:
+                if spans_multiple_screens(g, areas):
+                    pos += " [跨屏]"
+                else:
+                    idx = screen_for(g, areas)
+                    pos += " [屏幕%d %s]" % (idx + 1, areas[idx][0])
+            print("  %-12s d=%-2s %-18s %-22s %-28s %s" %
+                  (w.wid, w.desktop, w.app, w.wm_class[:22], pos, w.title[:30]),
                   ("[" + ",".join(tags) + "]") if tags else "")
         print("\n提示：把上面任意一段 WM_CLASS 或窗口标题里的词当作 show 的参数即可。")
+        print("      默认 show 会把窗口写回这里显示的原位置，双屏下不会跨屏。")
         return 0
     restore(choose(args.group, wins, args.include_dialogs), tile=args.tile,
             cols=args.cols, gap=max(0, args.gap), above=args.above,
-            keep_desktop=args.keep_desktop, dry_run=args.dry_run)
+            keep_desktop=args.keep_desktop,
+            restore_geometry=not args.no_restore_geometry,
+            tile_all_screens=args.tile_all_screens, dry_run=args.dry_run)
     return 0
 
 
